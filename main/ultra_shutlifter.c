@@ -55,13 +55,18 @@ done
 // ESP32-19 ultra_shutlifter/      esp-working
 // ESP32-20 ultra_shutlifter/      esp-sleeping
 
+// ESP32-92 ultra_shutlifter/      spare 1        
+// ESP32-93 ultra_shutlifter/      spare 2        
+
 #define WIFI_INITIATOR
 
 #if ESP32_(16) || \
     ESP32_(17) || \
     ESP32_(18) || \
     ESP32_(19) || \
-    ESP32_(20)
+    ESP32_(20) || \
+    ESP32_(92) || \
+    ESP32_(93)
 
 #   define DEBUG 2
 #   define MYSERVICE_PORT 8888         // enable/disable function

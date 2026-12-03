@@ -18,10 +18,8 @@ typedef unsigned int   _u32;
 // _u32 is treated incomp to uint32_t on this f...... machine????
 // but __u32 is treated comp to uint32_t
 typedef unsigned long  __u32;   
-typedef unsigned long long _u64;
-#else
-typedef unsigned long _u64;
 #endif
+typedef unsigned long long _u64;    // long is 32 bit on armhf: print with %ll..
 typedef _u8           *_u8p;
 typedef _u16          *_u16p;
 typedef _u32          *_u32p;
@@ -35,10 +33,8 @@ typedef int            _i32;
 // _i32 is treated incomp to int32_t on this f...... machine????
 // but __i32 is treated comp to int32_t
 typedef long           __i32;
-typedef long long      _i64;
-#else
-typedef long           _i64;
 #endif
+typedef long long      _i64;
 typedef _i8           *_i8p;
 typedef const _i8     *_i8cp;   // pointer to const chars: what a string literal is under -Wwrite-strings
 typedef _i16          *_i16p;
@@ -218,8 +214,8 @@ do { \
 #define fct4_debugfs_slow_ring_trc5_2(a, b, c, d, e) fct4_debugfs_slow_ring_trc(a, b, c)
 
 #if defined(PR05_)
-#define writel_(a, b) (PR05_("writel: *" #b " = " #a " [ *0x%016lx = 0x%lx ]\n", (_u64)(b), (_u64)(a)), writel((a), (b)))
-#define readl_(a) (PR05_("readl: *" #a " [ *0x%016lx == 0x%lx ]\n", (_u64)(a), (_u64)readl(a)), readl(a))
+#define writel_(a, b) (PR05_("writel: *" #b " = " #a " [ *0x%016llx = 0x%llx ]\n", (_u64)(b), (_u64)(a)), writel((a), (b)))
+#define readl_(a) (PR05_("readl: *" #a " [ *0x%016llx == 0x%llx ]\n", (_u64)(a), (_u64)readl(a)), readl(a))
 
 #define writel(a...) writel_(a)
 #define readl(a) readl_(a)
@@ -283,27 +279,27 @@ do { \
 
 #if defined(PR06_)
 #define bf_get_be32_(name, ptr) \
-        (PR06_("bf_get_be32: *" #ptr "->" #name " [ *0x%016lx == 0x%08x ]\n", \
+        (PR06_("bf_get_be32: *" #ptr "->" #name " [ *0x%016llx == 0x%08x ]\n", \
                 (_u64)&(ptr)->name##_WORD, bf_get_be32_(name, ptr)), \
                 \
                 bf_get_be32(name, ptr))
 #define bf_get_le32_(name, ptr) \
-        (PR06_("bf_get_le32: *" #ptr "->" #name " [ *0x%016lx == 0x%08x ]\n", \
+        (PR06_("bf_get_le32: *" #ptr "->" #name " [ *0x%016llx == 0x%08x ]\n", \
                 (_u64)&(ptr)->name##_WORD, bf_get_le32_(name, ptr)), \
                 \
                 bf_get_le32(name, ptr))
 #define bf_get_(name, ptr) \
-        (PR06_("bf_get: *" #ptr "->" #name " [ *0x%016lx == 0x%08x ]\n", \
+        (PR06_("bf_get: *" #ptr "->" #name " [ *0x%016llx == 0x%08x ]\n", \
                 (_u64)&(ptr)->name##_WORD, bf_get_(name, ptr)), \
                 \
                 bf_get(name, ptr))
 #define bf_set_le32_(name, ptr, value) \
-        (PR06_("bf_set_le32: *" #ptr "->" #name " <- " #value " [ *0x%016lx <- (0x%lx & 0x%x) << %d ]\n", \
+        (PR06_("bf_set_le32: *" #ptr "->" #name " <- " #value " [ *0x%016llx <- (0x%llx & 0x%x) << %d ]\n", \
                 (_u64)&(ptr)->name##_WORD, (_u64)(value), name##_MASK, name##_SHIFT), \
                 \
                 bf_set_le32(name, ptr, value))
 #define bf_set_(name, ptr, value) \
-        (PR06_("bf_set: *" #ptr "->" #name " <- " #value " [ *0x%016lx <- (0x%lx & 0x%x) << %d ]\n", \
+        (PR06_("bf_set: *" #ptr "->" #name " <- " #value " [ *0x%016llx <- (0x%llx & 0x%x) << %d ]\n", \
                 (_u64)&(ptr)->name##_WORD, (_u64)(value), name##_MASK, name##_SHIFT), \
                 \
                 bf_set(name, ptr, value))

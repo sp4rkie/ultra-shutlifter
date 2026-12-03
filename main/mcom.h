@@ -134,7 +134,7 @@ _i8 DEVICE_FW[32] = PROJECT "-" CDEF2STR(ENTITY) "-" SERNO;
  *
  * measured 2026_08_15: entity 53 (C5) spends 304..446ms in getaddrinfo() on ~80% of its wakeups
  * and 4.9ms on the other 20%, entity 2 does the identical lookup in 4.4..5.4ms nearly every time.
- * a tcpdump on host3 (the DNS server, 192.168.0.11) shows ONE query per wakeup, answered in
+ * a tcpdump on host3 (the DNS server, 192.168.0.16) shows ONE query per wakeup, answered in
  * ~400us, no retransmissions - so the 304ms is spent inside the C5, not on the network, and the
  * root cause is still unknown. this sidesteps it and pays for itself on the other chips too.
  *
@@ -1329,7 +1329,7 @@ host11  name_accesspoint2       pass_accesspoint4...    5G  ROTA5G_SSID # <-- ch
 host5 name_accesspoint2       pass_accesspoint4...    5G  ROTA5G_SSID # <-- chan 36 C5 only      
 host6 name_accesspoint2       pass_accesspoint4...    5G  ROTA5G_SSID # <-- chan 36 C5 only      
 host8 name_accesspoint2      pass_accesspoint2...    2G  ROTA2I_SSID # <-- chan 11 for test devices "study" / ALSO MICRO_AP!!!
-host11  name_accesspoint3      pass_accesspoint2...    2G  ROTA2K_SSID # <-- chan  6 for permanent devices "mediaroom"
+host11  name_accesspoint3      pass_accesspoint2...    2G  ROTA2K_SSID # <-- chan  1 for permanent devices "mediaroom" ( != ESPNOW_TOH_CHANNEL )
 ufire name_accesspoint2       pass_accesspoint4...    2G  UFIRE_SSID  # <-- ufire
 u2fire name_accesspoint7     pass_accesspoint4...    5G  U2FIRE_SSID # <-- u2fire
 host2 name_accesspoint2       pass_accesspoint4...    5G  ROTA5G_SSID # <-- ufire
@@ -2474,6 +2474,123 @@ _u8 espnow_gateway_mac[][ESP_NOW_ETH_ALEN] = {
     }
 
 /*
+ * ESPNOW_STATUS_GATE - take only a status that answers the CURRENT cmd. (2026_10_29)
+ *
+ * a status carries no serial, and espnow_recv_cb() takes the first one that arrives after mysend()
+ * cleared the buffer. but mysend() returns on the FIRST status, so the next cmd of a press is on
+ * air while the slower gateways are still answering the previous one: "oa ... od" sends od ~20ms
+ * after oa. measured 2026_10_29 12:50:35 (esp32-11, sniffers + bell log): mysend() for od returned
+ * at .058 on gw77's late answer to oa - bell logged od only at .064, od's own four statuses came
+ * .068-.078. od's real result was never awaited, a lost od would have beeped OK.
+ *
+ * the send callback says which legs a gateway ACKed, i.e. got, and a gateway answers its cmds in
+ * order. so per gateway espnow_due[i] counts the current cmd's ACKed legs not answered yet, and
+ * espnow_owed[i] those of older cmds: a status from i while espnow_owed[i] > 0 answers an older cmd
+ * and is dropped. limits, both no worse than before: a leg that FAILED at radio level but got
+ * through anyway (its ACK was lost) draws a status nobody expects - taken, as before. a gateway that
+ * ACKs and never answers makes its next status look old - dropped, the cmd waits for another
+ * gateway. what is owed is forgotten when the next cmd starts more than ESPNOW_STATUS_TIMEOUT after
+ * the previous one, and deep sleep forgets it anyway (plain RAM). define it in the PROJECT, before
+ * including this file
+ */
+#if defined(ESPNOW_STATUS_GATE) || defined(ESPNOW_SHADOW_REPORT)
+#if defined(MCOM_ARD)
+#   error ESPNOW_STATUS_GATE and ESPNOW_SHADOW_REPORT hook the idf mysend() only
+#endif
+#define ESPNOW_LEG_TRACK                        // one send callback serves both
+#define ESPNOW_LEG_Q                32          // outstanding sends, 4 legs x a few cmds
+#define ESPNOW_LEG_NONE             0xff        // espnow_leg_q[] entry of a send that is no cmd leg
+
+typedef struct {
+    _u8 gw;                 // index into espnow_gateway_mac[], ESPNOW_LEG_NONE = no cmd leg
+    _u8 gen;                // espnow_gen when it was sent (ESPNOW_STATUS_GATE)
+    _u8 try_;               // fan-out try, 0 = the first
+    _u8 rec;                // index into espnow_sh[] (ESPNOW_SHADOW_REPORT)
+} espnow_leg_t;
+
+_Static_assert(_NE(espnow_gateway_mac) <= 8, "per gateway masks and counters cover 8");
+
+espnow_leg_t espnow_leg_q[ESPNOW_LEG_Q];
+volatile _u32 espnow_leg_q_head, espnow_leg_q_tail;
+#endif  // defined(ESPNOW_STATUS_GATE) || defined(ESPNOW_SHADOW_REPORT)
+
+#if defined(ESPNOW_STATUS_GATE)
+_u8 espnow_gen;                         // bumped per cmd, every leg carries it
+_u8 espnow_due[8], espnow_owed[8];      // per gateway, see above
+_u32 espnow_gen_ms;                     // when the current cmd started
+_u32 espnow_gate_dropped;               // statuses dropped as answers to older cmds, since boot
+portMUX_TYPE espnow_gate_mux = portMUX_INITIALIZER_UNLOCKED;
+
+_u32 espnow_gate_pass(const _u8 *src);
+#define ESPNOW_LEG_GEN              espnow_gen
+#else
+#define ESPNOW_LEG_GEN              0
+#endif  // defined(ESPNOW_STATUS_GATE)
+
+/*
+ * ESPNOW_SHADOW_REPORT - record what an ACK-gated fan-out WOULD have decided, change nothing.
+ *
+ * 2026_10_29: every cmd goes to all NUM_ESPNOW_GATEWAYS, one unicast each. an ACK-gated fan-out
+ * (stop once two gateways ACKed at radio level) would save most of the airtime - over a month the
+ * cellar leg alone was 59% of all remote transmit frames - but a radio ACK only proves the gateway
+ * got the frame, not that the cmd went through. so first a month of the remote's own view: the
+ * send callback knows ACK or FAIL for every leg exactly, where the sniffers can only infer it from
+ * the burst length.
+ *
+ * per cmd: serial, how often it went out (ESPNOW_RESEND_UNANSWERED), per gateway ACK/FAIL of the
+ * FIRST try with the time from the first esp_now_send() to that leg's callback, the mask of the
+ * gateways whose status arrived, and which status came first and when.
+ *
+ * the report is a unicast to the gateway whose status came first (gateway 0 if none did), and it
+ * STARTS WITH '^'. the gateway parses every unicast with BR_CMD_MATCH (ultra_espnow_gw.c), which
+ * begins "^([^^]+)" - a payload starting with '^' can never match, so the gateway ACKs it at radio
+ * level and drops it: nothing forwarded, nothing answered, nothing logged without DEBUG. only the
+ * collector mesh reads it. NOT a broadcast on purpose: every initiator's espnow_recv_cb() takes
+ * the first frame it gets as its status, broadcasts included, so a report broadcast while another
+ * remote or a thermometer waits for its status would be taken for that status.
+ *
+ *   ^shadow r<report no> l<late> g<mac tail of gw 0>,<gw 1>,... | ^<serial>S t<tries>
+ *           m<status mask hex> s<idx of first status>/<ms> <idx><A|F><ms to callback> ... | ^<serial>S ...
+ *
+ * l = statuses that came too late to be booked since the previous report (after it was sent, or
+ * with no cmd left waiting for that gateway). "<idx>-" = no callback within ESPNOW_SHADOW_WAIT_MS.
+ * idx is the position in espnow_gateway_mac[],
+ * which the g field spells out, so a report needs no outside table. define it in the PROJECT,
+ * before including this file, and call espnow_shadow_flush() once per key press
+ */
+#if defined(ESPNOW_SHADOW_REPORT)
+#if defined(MCOM_ARD)
+#   error ESPNOW_SHADOW_REPORT hooks the idf mysend() only
+#endif
+#define ESPNOW_EVENT_SHADOW_SENT    (1 << 1)    // outside ESPNOW_EVENT_RESPONSE_MASK on purpose
+#define ESPNOW_SHADOW_MAX_CMDS      4           // what fits one report, ~45 chars a cmd
+#define ESPNOW_SHADOW_WAIT_MS       100         // for late legs and statuses, from the newest cmd's send
+
+typedef struct {
+    _u8 serial;
+    _u8 tries;              // fan-outs sent, > 1 only with ESPNOW_RESEND_UNANSWERED
+    _u8 done;               // bit i: callback seen for gateway i (first try)
+    _u8 ack;                // bit i: ... and it was ESP_NOW_SEND_SUCCESS
+    _u8 ans;                // bit i: a status from gateway i arrived
+    _u8 first;              // gateway whose status came first, 0xff none
+    _u32 t0_us;             // first esp_now_send() of the cmd
+    _u32 first_us;          // t0 -> first status
+    _u32 cb_us[8];          // t0 -> callback, per gateway
+} espnow_shadow_cmd_t;
+
+espnow_shadow_cmd_t espnow_sh[ESPNOW_SHADOW_MAX_CMDS];
+volatile _u32 espnow_sh_n;
+RTC_DATA_ATTR _u32 espnow_sh_report;   // report number, a gap = a report no sniffer caught
+RTC_DATA_ATTR _u32 espnow_sh_late;     // statuses nothing was waiting for, since the last report
+
+void espnow_shadow_on_status(const _u8 *src);
+void espnow_shadow_on_sent(const espnow_leg_t *q, esp_now_send_status_t status);
+#define ESPNOW_LEG_REC              (espnow_sh_n - 1)
+#else
+#define ESPNOW_LEG_REC              0
+#endif  // defined(ESPNOW_SHADOW_REPORT)
+
+/*
  * this is for solicited packets e.g. status
  */
 void
@@ -2487,6 +2604,12 @@ espnow_recv_cb(const esp_now_recv_info_t *info,
      *    this could happen in PRE-ACKing case as all gateways ack unconditionally with STAT_OK
      *    there is no common sync point yet at this stage of processing the cmds
      */
+#if defined(ESPNOW_SHADOW_REPORT)
+    espnow_shadow_on_status(info->src_addr);   // every status, also the ones tossed below
+#endif
+#if defined(ESPNOW_STATUS_GATE)
+    if (!espnow_gate_pass(info->src_addr)) return;     // answers an older cmd
+#endif
     if (!espnow_sol_pkt.len) {          // check buffer free first to avoid mutual overwrites
 #if defined(MCOM_ARD)
         len = _min(len, _SZ(espnow_sol_pkt.data) - 1);  // allow for appending a zero char
@@ -2500,6 +2623,256 @@ espnow_recv_cb(const esp_now_recv_info_t *info,
         xEventGroupSetBits(espnow_sol_events, ESPNOW_EVENT_RESPONSE_RECEIVED(0));
     }
 }
+
+#if defined(ESPNOW_LEG_TRACK)
+/*
+ * one callback per esp_now_send(), in the order they were issued - the driver works a single tx
+ * queue strictly in order (sniffers 2026_10_29: leg k+1 starts ~1ms after leg k's LAST retry,
+ * whatever leg k cost). so popping espnow_leg_q[] pairs each callback with its send without
+ * parsing the frame. hence EVERY esp_now_send() of the initiator pushes its entry first
+ */
+void
+espnow_send_cb(const esp_now_send_info_t *tx_info, esp_now_send_status_t status)
+{
+    if (espnow_leg_q_tail == espnow_leg_q_head) return;     // nothing outstanding, not ours
+    espnow_leg_t q = espnow_leg_q[espnow_leg_q_tail % ESPNOW_LEG_Q];
+    ++espnow_leg_q_tail;
+    if (q.gw == ESPNOW_LEG_NONE) {
+#if defined(ESPNOW_SHADOW_REPORT)
+        xEventGroupSetBits(espnow_sol_events, ESPNOW_EVENT_SHADOW_SENT);
+#endif
+        return;
+    }
+#if defined(ESPNOW_STATUS_GATE)
+    if (status == ESP_NOW_SEND_SUCCESS) {
+        taskENTER_CRITICAL(&espnow_gate_mux);
+        if (q.gen == espnow_gen) {
+            ++espnow_due[q.gw];
+        } else {
+            ++espnow_owed[q.gw];                // an older cmd's leg, ACKed after the next cmd started
+        }
+        taskEXIT_CRITICAL(&espnow_gate_mux);
+    }
+#endif
+#if defined(ESPNOW_SHADOW_REPORT)
+    espnow_shadow_on_sent(&q, status);
+#endif
+}
+
+/*
+ * pushed right before each esp_now_send(), popped by its callback
+ */
+#define ESPNOW_LEG_PUSH(gw_, try_n) \
+do { \
+    espnow_leg_t _q = { .gw = (gw_), .gen = ESPNOW_LEG_GEN, .try_ = (try_n), .rec = ESPNOW_LEG_REC }; \
+    espnow_leg_q[espnow_leg_q_head % ESPNOW_LEG_Q] = _q; \
+    ++espnow_leg_q_head; \
+} while (0)
+
+/*
+ * esp_now_init() starts with no send outstanding: callbacks owed by a previous one never come
+ */
+void
+espnow_leg_reset()
+{
+    espnow_leg_q_tail = espnow_leg_q_head;
+#if defined(ESPNOW_STATUS_GATE)
+    taskENTER_CRITICAL(&espnow_gate_mux);
+    memset(espnow_due, 0, _SZ(espnow_due));
+    memset(espnow_owed, 0, _SZ(espnow_owed));
+    taskEXIT_CRITICAL(&espnow_gate_mux);
+#endif
+}
+#define ESPNOW_SEND_CB_REGISTER() \
+do { \
+    espnow_leg_reset(); \
+    ESP_ERROR_CHECK(esp_now_register_send_cb(espnow_send_cb)); \
+} while (0)
+#define ESPNOW_SEND_CB_UNREGISTER() ESP_ERROR_CHECK(esp_now_unregister_send_cb())
+#endif  // defined(ESPNOW_LEG_TRACK)
+
+#if defined(ESPNOW_STATUS_GATE)
+/*
+ * mysend(), before it clears the status buffer: a new cmd starts, so whatever the previous one is
+ * still due from a gateway is now owed by it - unless that cmd is older than ESPNOW_STATUS_TIMEOUT
+ */
+void
+espnow_gate_open()
+{
+    _u32 now = (_u32)(esp_timer_get_time() / 1000);
+
+    taskENTER_CRITICAL(&espnow_gate_mux);
+    _u32 stale = now - espnow_gen_ms > ESPNOW_STATUS_TIMEOUT;
+    for (_u32 i = 0; i < NUM_ESPNOW_GATEWAYS; ++i) {
+        espnow_owed[i] = stale ? 0 : espnow_owed[i] + espnow_due[i];
+        espnow_due[i] = 0;
+    }
+    ++espnow_gen;
+    espnow_gen_ms = now;
+    taskEXIT_CRITICAL(&espnow_gate_mux);
+}
+
+/*
+ * espnow_recv_cb(): 0 = this status answers an older cmd, drop it. a sender that is none of the
+ * gateways passes, as everything did before
+ */
+_u32
+espnow_gate_pass(const _u8 *src)
+{
+    _u32 pass = 1;
+
+    for (_u32 i = 0; i < NUM_ESPNOW_GATEWAYS; ++i) {
+        if (!memcmp(src, espnow_gateway_mac[i], ESP_NOW_ETH_ALEN)) {
+            taskENTER_CRITICAL(&espnow_gate_mux);
+            if (espnow_owed[i]) {
+                --espnow_owed[i];
+                ++espnow_gate_dropped;
+                pass = 0;
+            } else if (espnow_due[i]) {
+                --espnow_due[i];
+            }
+            taskEXIT_CRITICAL(&espnow_gate_mux);
+            break;
+        }
+    }
+    return pass;
+}
+#endif  // defined(ESPNOW_STATUS_GATE)
+
+#if defined(ESPNOW_SHADOW_REPORT)
+/*
+ * espnow_send_cb() for a cmd leg: book its ACK/FAIL to the record it was sent for
+ */
+void
+espnow_shadow_on_sent(const espnow_leg_t *q, esp_now_send_status_t status)
+{
+    _u32 now = (_u32)esp_timer_get_time();
+    espnow_shadow_cmd_t *c = &espnow_sh[q->rec];
+
+    if (q->try_ || (c->done & (1 << q->gw))) return;    // first try only, that is what gating decides on
+    c->done |= 1 << q->gw;
+    if (status == ESP_NOW_SEND_SUCCESS) c->ack |= 1 << q->gw;
+    c->cb_us[q->gw] = now - c->t0_us;
+}
+
+/*
+ * a status from a gateway. espnow_recv_cb() keeps only the first for the caller, this sees them
+ * all. a status carries no serial, and the cmds of one press are NOT far apart: mysend() returns
+ * on the first status, so "oa ... od" puts od on air ~20ms after oa, while oa's slower gateways are
+ * still answering (sniffers 2026_10_29: two of oa's four statuses landed after od was sent). but
+ * each gateway answers its cmds in order, so a status from gateway i belongs to the OLDEST cmd
+ * still without one from i. one a gateway never sends shifts that gateway's later ones a cmd early
+ * - within a press only, the table is flushed per press
+ */
+void
+espnow_shadow_on_status(const _u8 *src)
+{
+    _u32 now = (_u32)esp_timer_get_time();
+
+    for (_u32 i = 0; i < NUM_ESPNOW_GATEWAYS; ++i) {
+        if (!memcmp(src, espnow_gateway_mac[i], ESP_NOW_ETH_ALEN)) {
+            for (_u32 k = 0; k < espnow_sh_n; ++k) {
+                espnow_shadow_cmd_t *c = &espnow_sh[k];
+                if (c->ans & (1 << i)) continue;
+                if (!c->ans) {
+                    c->first = i;
+                    c->first_us = now - c->t0_us;
+                }
+                c->ans |= 1 << i;
+                return;
+            }
+            ++espnow_sh_late;
+            return;
+        }
+    }
+}
+
+/*
+ * still worth waiting for: a leg without its callback, or a leg ACKed at radio level whose
+ * gateway has not answered yet
+ */
+_u32
+espnow_shadow_pending()
+{
+    if (espnow_leg_q_tail != espnow_leg_q_head) return 1;
+    for (_u32 k = 0; k < espnow_sh_n; ++k) {
+        if (espnow_sh[k].ack & ~espnow_sh[k].ans) return 1;
+    }
+    return 0;
+}
+
+/*
+ * send what was recorded since the last flush as one report, then forget it. waits first for
+ * the fan-out's outstanding callbacks (the cellar leg alone is ~35ms of retries) and for the
+ * statuses of every ACKed leg - mysend() returned on the FIRST status, the others are still on
+ * their way (2026_10_29: reporting without this wait booked them as missing). bounded by
+ * ESPNOW_SHADOW_WAIT_MS from the newest cmd's send, so a gateway that really stays silent costs at
+ * most that. then waits for the report's own callback, so neither a following esp_wifi_stop() nor
+ * deep sleep cuts it off. the project calls it once per key press, after the status beep was
+ * queued, so the wait runs under the tone
+ */
+void
+espnow_shadow_flush()
+{
+    _i8 msg[ESP_NOW_MAX_DATA_LEN];
+    const _i32 sz = _SZ(msg);
+    _i32 n;
+    _u32 to = 0;                                // gateway the report goes to
+
+    if (!espnow_sh_n) return;
+    _u32 t0 = espnow_sh[espnow_sh_n - 1].t0_us;
+    while (espnow_shadow_pending() && (_u32)esp_timer_get_time() - t0 < ESPNOW_SHADOW_WAIT_MS * 1000) {
+        vTaskDelay(1);
+    }
+    ++espnow_sh_report;
+    n = snprintf(msg, sz, "^shadow r%u l%u g", espnow_sh_report, espnow_sh_late);
+    espnow_sh_late = 0;
+    for (_u32 i = 0; i < NUM_ESPNOW_GATEWAYS && n < sz; ++i) {
+        n += snprintf(msg + n, sz - n, "%s%02x%02x", i ? "," : "", espnow_gateway_mac[i][4], espnow_gateway_mac[i][5]);
+    }
+    for (_u32 k = 0; k < espnow_sh_n && n < sz; ++k) {
+        espnow_shadow_cmd_t *c = &espnow_sh[k];
+        n += snprintf(msg + n, sz - n, " | ^%uS t%u m%x", c->serial, c->tries, c->ans);
+        if (c->first != 0xff && n < sz) {
+            n += snprintf(msg + n, sz - n, " s%u/%u.%u", c->first, c->first_us / 1000, c->first_us / 100 % 10);
+            to = c->first;                      // the newest cmd's best link carries the report
+        }
+        for (_u32 i = 0; i < NUM_ESPNOW_GATEWAYS && n < sz; ++i) {
+            if (c->done & (1 << i)) {
+                n += snprintf(msg + n, sz - n, " %u%c%u.%u", i, (c->ack & (1 << i)) ? 'A' : 'F', c->cb_us[i] / 1000, c->cb_us[i] / 100 % 10);
+            } else {
+                n += snprintf(msg + n, sz - n, " %u-", i);
+            }
+        }
+    }
+    n = min(n, sz - 1);     // snprintf returns what it WANTED to write
+    espnow_sh_n = 0;
+
+    xEventGroupClearBits(espnow_sol_events, ESPNOW_EVENT_SHADOW_SENT);
+    ESPNOW_LEG_PUSH(ESPNOW_LEG_NONE, 0);
+    if (esp_now_send(espnow_gateway_mac[to], (_u8p)msg, n + 1) == ESP_OK) {     // copy terminating 0 like the cmds
+        xEventGroupWaitBits(espnow_sol_events, ESPNOW_EVENT_SHADOW_SENT, pdTRUE, pdFALSE, pdMS_TO_TICKS(50));
+    } else {
+        --espnow_leg_q_head;                    // no callback will come for it
+    }
+PR02("%s -> gw %u\n", msg, to);
+}
+
+/*
+ * a new cmd starts. a full table is reported first - the per press flush keeps it far from that
+ */
+void
+espnow_shadow_open(_u8 serial)
+{
+    if (espnow_sh_n == ESPNOW_SHADOW_MAX_CMDS) espnow_shadow_flush();
+    espnow_shadow_cmd_t *c = &espnow_sh[espnow_sh_n];
+    memset(c, 0, _SZ(*c));
+    c->serial = serial;
+    c->first = 0xff;
+    c->t0_us = (_u32)esp_timer_get_time();
+    ++espnow_sh_n;
+}
+#endif  // defined(ESPNOW_SHADOW_REPORT)
 
 #elif defined(ESPNOW_TARGET)
 
@@ -2599,16 +2972,23 @@ do { \
     } \
 } while (0)
 
+#if !defined(ESPNOW_SEND_CB_REGISTER)
+#define ESPNOW_SEND_CB_REGISTER()
+#define ESPNOW_SEND_CB_UNREGISTER()
+#endif
+
 #define ESPNOW_INIT() \
 do { \
     ESPNOW_QUE_INIT(); \
     ESP_ERROR_CHECK(esp_now_init()); \
     ESP_ERROR_CHECK(esp_now_register_recv_cb(espnow_recv_cb)); \
+    ESPNOW_SEND_CB_REGISTER(); \
     ESPNOW_ADD_PEERS(); /* ESPNOW_TARGETS only */ \
 } while (0)
 
 #define ESPNOW_DEINIT() \
 do { \
+    ESPNOW_SEND_CB_UNREGISTER(); \
     ESP_ERROR_CHECK(esp_now_unregister_recv_cb()); \
     ESP_ERROR_CHECK(esp_now_deinit()); \
     ESPNOW_QUE_DEINIT(); \
@@ -4322,6 +4702,9 @@ if (isESPNOW(host)) {
      * i.e. NO trailing '\n'
      */
     PR01("espnow cmd: %lu [%s] len %d -> gateway\n", tstamp(), cmd, strlen(cmd));
+#if defined(ESPNOW_STATUS_GATE)
+    espnow_gate_open();         // BEFORE the buffer is freed: from here on a late status of the previous cmd is dropped
+#endif
     espnow_sol_pkt.len = 0;     // indicate buffer free for cb routines
     xEventGroupClearBits(espnow_sol_events, ESPNOW_EVENT_RESPONSE_MASK);
 
@@ -4341,8 +4724,17 @@ if (isESPNOW(host)) {
      * this ensures only valid status data is queued if xEventGroupWaitBits() triggers
      */
     EventBits_t bits;
+#if defined(ESPNOW_SHADOW_REPORT)
+    espnow_shadow_open(multi_gw_serial_no - 1);  // the serial was bumped right after use above
+#endif
     for (_i32 tries = 0; ; ++tries) {           // signed: with the default 0, >= would be always true
+#if defined(ESPNOW_SHADOW_REPORT)
+        ++espnow_sh[espnow_sh_n - 1].tries;
+#endif
         for (_u32 i = 0; i < NUM_ESPNOW_GATEWAYS; ++i) {
+#if defined(ESPNOW_LEG_TRACK)
+            ESPNOW_LEG_PUSH(i, tries);
+#endif
             ESP_ERROR_CHECK(esp_now_send(espnow_gateway_mac[i], (_u8p)cmd, strlen(cmd) + 1)); // copy terminating 0
             PR02("esp_now_send %d " MACSTR "\n", i, MAC2STR(espnow_gateway_mac[i]));
         }
@@ -4368,6 +4760,9 @@ if (isESPNOW(host)) {
      * the status received contains a trailing '\n' and is sent without terminating null
      * to match historic mysend behavior
      */
+#if defined(ESPNOW_STATUS_GATE)
+PR02("espnow gate: %u statuses of older cmds dropped since boot\n", espnow_gate_dropped);
+#endif
     if (bits & ESPNOW_EVENT_RESPONSE_MASK) {
         // any of the possible RCV packets alone is sufficient to cancel the timeout of all
         // care must be taken to toss duplicates right before coming here:
